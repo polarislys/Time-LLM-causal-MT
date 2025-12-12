@@ -107,7 +107,9 @@ parser.add_argument('--causal_pc_alpha', type=float, default=0.05, help='signifi
 parser.add_argument('--causal_top_k', type=int, default=10, help='top k causal relationships to use')
 parser.add_argument('--use_causal_loss', action='store_true', help='add causal consistency loss')
 parser.add_argument('--causal_loss_weight', type=float, default=0.1, help='weight for causal consistency loss')
-
+# 在 causal_loss_weight 之后添加
+parser.add_argument('--causal_token_k', type=int, default=8, 
+                    help='number of causal tokens (compress from n_vars to K, set to -1 to disable compression)')
 
 args = parser.parse_args()
 accelerator = Accelerator()

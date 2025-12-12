@@ -89,8 +89,8 @@ class Model(nn.Module):
             self.gpt2_config = GPT2Config.from_pretrained('openai-community/gpt2', cache_dir=configs.llm_cache_dir)
 
             self.gpt2_config.num_hidden_layers = configs.llm_layers
-            self.gpt2_config.output_attentions = True
-            self.gpt2_config.output_hidden_states = True
+            self.gpt2_config.output_attentions = False
+            self.gpt2_config.output_hidden_states = False
             try:
                 self.llm_model = GPT2Model.from_pretrained(
                     'openai-community/gpt2',
@@ -237,25 +237,20 @@ class Model(nn.Module):
         lags = self.calcute_lags(x_enc)
         trends = x_enc.diff(dim=1).sum(dim=1)
         
-        # 获取因果知识提示（自适应）
-        causal_prompt_list = ["" ] * (B * N)
+        # 获取因果知识提示（自适应）- 只生成 B 个
+        causal_prompt_list = [""] * B
         if self.use_causal and hasattr(self, 'causal_module'):
-            # 使用自适应 prompt：根据每个batch的趋势生成
-            # 为每个batch生成一个prompt，然后复制N次（每个变量用同一个prompt）
-            batch_prompts = self.causal_module.get_adaptive_causal_prompt(trends_per_var)
-            # 将batch prompts扩展到 (B*N) 个
-            for b_idx in range(B):
-                for n_idx in range(N):
-                    causal_prompt_list[b_idx * N + n_idx] = batch_prompts[b_idx]
-        
+            causal_prompt_list = self.causal_module.get_adaptive_causal_prompt(trends_per_var)
+
+        # 只构造 B 个 prompt（每个 batch 一个）
         prompt = []
-        for b in range(x_enc.shape[0]):
-            min_values_str = str(min_values[b].tolist()[0])
-            max_values_str = str(max_values[b].tolist()[0])
-            median_values_str = str(medians[b].tolist()[0])
-            lags_values_str = str(lags[b].tolist())
+        for b in range(B):
+            # 取第一个变量的统计量作为代表（或者可以取平均）
+            min_values_str = str(min_values[b * N].tolist()[0])
+            max_values_str = str(max_values[b * N].tolist()[0])
+            median_values_str = str(medians[b * N].tolist()[0])
+            lags_values_str = str(lags[b * N].tolist())
             
-            # 获取当前样本的因果 prompt
             causal_prompt_text = causal_prompt_list[b]
             
             prompt_ = (
@@ -266,16 +261,20 @@ class Model(nn.Module):
                 f"min value {min_values_str}, "
                 f"max value {max_values_str}, "
                 f"median value {median_values_str}, "
-                f"the trend of input is {'upward' if trends[b] > 0 else 'downward'}, "
+                f"the trend of input is {'upward' if trends[b * N] > 0 else 'downward'}, "
                 f"top 5 lags are : {lags_values_str}<|<end_prompt>|>"
             )
-
             prompt.append(prompt_)
 
         x_enc = x_enc.reshape(B, N, T).permute(0, 2, 1).contiguous()
 
-        prompt = self.tokenizer(prompt, return_tensors="pt", padding=True, truncation=True, max_length=2048).input_ids
-        prompt_embeddings = self.llm_model.get_input_embeddings()(prompt.to(x_enc.device))  # (batch, prompt_token, dim)
+        # Tokenize B 个 prompt
+        prompt_tokens = self.tokenizer(prompt, return_tensors="pt", padding=True, truncation=True, max_length=2048).input_ids
+        prompt_embeddings_B = self.llm_model.get_input_embeddings()(prompt_tokens.to(x_enc.device))  # (B, Lp, d_llm)
+
+        # 扩展到 B*N（每个变量复用同一个 batch 的 prompt）
+        Lp = prompt_embeddings_B.shape[1]
+        prompt_embeddings = prompt_embeddings_B.unsqueeze(1).expand(B, N, Lp, self.d_llm).reshape(B * N, Lp, self.d_llm)
 
         source_embeddings = self.mapping_layer(self.word_embeddings.permute(1, 0)).permute(1, 0)
 

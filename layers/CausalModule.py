@@ -422,51 +422,45 @@ class CausalModule(nn.Module):
         return prompts
     
     def compute_consistency_loss(self, input_data: torch.Tensor, predictions: torch.Tensor) -> torch.Tensor:
-            """
-            计算因果一致性损失
-            Args:
-                input_data: 输入数据 (batch, seq_len, n_vars)
-                predictions: 预测值 (batch, pred_len, n_vars)
-            Returns:
-                consistency_loss: 因果一致性损失
-            """
-            if not hasattr(self, 'causal_matrix') or self.causal_matrix is None:
-                return torch.tensor(0.0, device=predictions.device)
-            
-            batch_size, pred_len, n_vars = predictions.shape
-            
-            # 将因果矩阵移至当前设备
-            causal_matrix = self.causal_matrix.to(predictions.device)
-            
-            # 计算预测的时间差分作为趋势信号
-            pred_trends = predictions[:, 1:, :] - predictions[:, :-1, :]  # (batch, pred_len-1, n_vars)
-            
-            loss = torch.tensor(0.0, device=predictions.device)
-            count = 0
-            
-            # 对每个时间步计算因果一致性
-            for t in range(min(pred_trends.shape[1] - 1, 10)):  # 限制最多检查10个时间步
-                for cause_idx in range(n_vars):
-                    for effect_idx in range(n_vars):
-                        # 检查各个时间滞后的因果关系
-                        for lag in range(1, min(t + 1, self.tau_max + 1)):
-                            strength = causal_matrix[0, cause_idx, effect_idx, lag]
-                            if abs(strength) > 0.1:  # 有显著因果关系
-                                if t >= lag:
-                                    cause_trend = pred_trends[:, t - lag, cause_idx]
-                                    effect_trend = pred_trends[:, t, effect_idx]
-                                    
-                                    # 如果因果关系是正向的，cause和effect趋势应该相同
-                                    # 如果是负向的，它们应该相反
-                                    expected = torch.sign(cause_trend) * torch.sign(torch.tensor(strength, device=predictions.device))
-                                    actual = torch.sign(effect_trend)
-                                    
-                                    # 计算因果一致性损失（符号不一致则惩罚）
-                                    loss += torch.mean(torch.abs(expected - actual))
-                                    count += 1
-            
-            # 归一化
-            if count > 0:
-                loss = loss / count
-            
-            return loss
+        if not hasattr(self, 'causal_matrix') or self.causal_matrix is None:
+            return torch.tensor(0.0, device=predictions.device)
+        
+        batch_size, pred_len, n_vars = predictions.shape
+        causal_matrix = self.causal_matrix.to(predictions.device)
+        pred_trends = predictions[:, 1:, :] - predictions[:, :-1, :]  # (B, pred_len-1, N)
+        
+        # 预先提取显著因果边（只做一次）
+        if not hasattr(self, '_causal_edges'):
+            edges = []
+            for cause_idx in range(n_vars):
+                for effect_idx in range(n_vars):
+                    for lag in range(1, self.tau_max + 1):
+                        strength = causal_matrix[0, cause_idx, effect_idx, lag].item()
+                        if abs(strength) > 0.1:
+                            edges.append((cause_idx, effect_idx, lag, strength))
+            self._causal_edges = edges
+        
+        if len(self._causal_edges) == 0:
+            return torch.tensor(0.0, device=predictions.device)
+        
+        # 向量化计算
+        loss = 0.0
+        count = 0
+        max_t = min(pred_trends.shape[1] - 1, 10)
+        
+        for cause_idx, effect_idx, lag, strength in self._causal_edges:
+            for t in range(lag, max_t + 1):
+                if t >= lag and t < pred_trends.shape[1]:
+                    cause_trend = pred_trends[:, t - lag, cause_idx]  # (B,)
+                    effect_trend = pred_trends[:, t, effect_idx]  # (B,)
+                    
+                    # 向量化符号一致性检查
+                    expected_sign = torch.sign(cause_trend) * torch.sign(torch.tensor(strength, device=predictions.device))
+                    actual_sign = torch.sign(effect_trend)
+                    loss += torch.mean(torch.abs(expected_sign - actual_sign))
+                    count += 1
+        
+        if count > 0:
+            loss = loss / count
+        
+        return loss
