@@ -211,7 +211,11 @@ class Dataset_ETT_minute(Dataset):
         return seq_x, seq_y, seq_x_mark, seq_y_mark
 
     def __len__(self):
-        return (len(self.data_x) - self.seq_len - self.pred_len + 1) * self.enc_in
+        # 在多变量模式(M)下，返回时间窗口数量；否则返回 tot_len * enc_in（原始CI模式）
+        if self.features == 'M':
+            return self.tot_len
+        else:
+            return self.tot_len * self.enc_in
 
     def inverse_transform(self, data):
         return self.scaler.inverse_transform(data)
@@ -302,21 +306,37 @@ class Dataset_Custom(Dataset):
         self.data_stamp = data_stamp
 
     def __getitem__(self, index):
-        feat_id = index // self.tot_len
-        s_begin = index % self.tot_len
+    # 多变量模式：直接使用 index 作为时间位置
+    # 单变量模式：使用 feat_id 逻辑
+        if self.features == 'M':
+            s_begin = index
+            feat_id = 0  # 不使用，但为了后续代码兼容性保留
+        else:
+            feat_id = index // self.tot_len
+            s_begin = index % self.tot_len
 
         s_end = s_begin + self.seq_len
         r_begin = s_end - self.label_len
         r_end = r_begin + self.label_len + self.pred_len
-        seq_x = self.data_x[s_begin:s_end, feat_id:feat_id + 1]
-        seq_y = self.data_y[r_begin:r_end, feat_id:feat_id + 1]
+        # 如果是多变量模式(M)，加载所有变量；否则只加载单个变量
+        if self.features == 'M':
+            seq_x = self.data_x[s_begin:s_end, :]
+            seq_y = self.data_y[r_begin:r_end, :]
+        else:
+            seq_x = self.data_x[s_begin:s_end, feat_id:feat_id + 1]
+            seq_y = self.data_y[r_begin:r_end, feat_id:feat_id + 1]
+
         seq_x_mark = self.data_stamp[s_begin:s_end]
         seq_y_mark = self.data_stamp[r_begin:r_end]
 
         return seq_x, seq_y, seq_x_mark, seq_y_mark
 
     def __len__(self):
-        return (len(self.data_x) - self.seq_len - self.pred_len + 1) * self.enc_in
+        # 在多变量模式(M)下，返回时间窗口数量；否则返回 tot_len * enc_in（原始CI模式）
+        if self.features == 'M':
+            return self.tot_len
+        else:
+            return self.tot_len * self.enc_in
 
     def inverse_transform(self, data):
         return self.scaler.inverse_transform(data)

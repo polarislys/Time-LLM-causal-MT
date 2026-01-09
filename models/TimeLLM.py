@@ -40,6 +40,7 @@ class Model(nn.Module):
         self.d_llm = configs.llm_dim
         self.patch_len = configs.patch_len
         self.stride = configs.stride
+        self.enc_in = configs.enc_in  # 保存变量数量
 
         if configs.llm_model == 'LLAMA':
             # self.llama_config = LlamaConfig.from_pretrained('/mnt/alps/modelhub/pretrained_model/LLaMA/7B_hf/')
@@ -77,7 +78,7 @@ class Model(nn.Module):
                     cache_dir=configs.llm_cache_dir,
                 )
             except EnvironmentError:  # downloads the tokenizer from HF if not already done
-                print("Local tokenizer files not found. Atempting to download them..")
+                print("Local tokenizer files not found. Attempting to download them..")
                 self.tokenizer = LlamaTokenizer.from_pretrained(
                     # "/mnt/alps/modelhub/pretrained_model/LLaMA/7B_hf/tokenizer.model",
                     'huggyllama/llama-7b',
@@ -117,7 +118,7 @@ class Model(nn.Module):
                     cache_dir=configs.llm_cache_dir,
                 )
             except EnvironmentError:  # downloads the tokenizer from HF if not already done
-                print("Local tokenizer files not found. Atempting to download them..")
+                print("Local tokenizer files not found. Attempting to download them..")
                 self.tokenizer = GPT2Tokenizer.from_pretrained(
                     'openai-community/gpt2',
                     trust_remote_code=True,
@@ -156,7 +157,7 @@ class Model(nn.Module):
                     cache_dir=configs.llm_cache_dir,
                 )
             except EnvironmentError:  # downloads the tokenizer from HF if not already done
-                print("Local tokenizer files not found. Atempting to download them..")
+                print("Local tokenizer files not found. Attempting to download them..")
                 self.tokenizer = BertTokenizer.from_pretrained(
                     'google-bert/bert-base-uncased',
                     trust_remote_code=True,
@@ -175,6 +176,10 @@ class Model(nn.Module):
 
         for param in self.llm_model.parameters():
             param.requires_grad = False
+        
+        # 启用GPT2的梯度检查点
+        if hasattr(self.llm_model, 'gradient_checkpointing_enable'):
+            self.llm_model.gradient_checkpointing_enable()
 
         if configs.prompt_domain:
             self.description = configs.content
@@ -208,6 +213,8 @@ class Model(nn.Module):
             # 因果token的数量
             self.n_causal_tokens = configs.enc_in
         self.normalize_layers = Normalize(configs.enc_in, affine=False)
+        self.current_epoch = 0
+        self.total_epochs = getattr(configs, 'train_epochs', 15)
 
     def forward(self, x_enc, x_mark_enc, x_dec, x_mark_dec, mask=None):
         if self.task_name == 'long_term_forecast' or self.task_name == 'short_term_forecast':
@@ -216,46 +223,42 @@ class Model(nn.Module):
         return None
 
     def forecast(self, x_enc, x_mark_enc, x_dec, x_mark_dec):
-
+        # 1. 归一化与 NaN 清洗
         x_enc = self.normalize_layers(x_enc, 'norm')
+        if torch.isnan(x_enc).any() or torch.isinf(x_enc).any():
+            x_enc = torch.nan_to_num(x_enc, nan=0.0, posinf=0.0, neginf=0.0)
+        B, T, N = x_enc.size()  # 直接获取，不需要任何校验
+        
+        # 3. 计算趋势
+        trends_per_var = x_enc.diff(dim=1).mean(dim=1)  # (B, N)
 
-        B, T, N = x_enc.size()
-        
-        # 在reshape之前计算trends（需要保持(B, N)的形状）
-        # trends: (B, N) - 每个batch中每个变量的趋势
-        # 计算每个变量在时间维度上的平均变化率
-        # x_enc: (B, T, N)
-        # diff(dim=1): (B, T-1, N) - 时间维度上的差分
-        # mean(dim=1): (B, N) - 对时间维度求平均，保留batch和变量维度
-        trends_per_var = x_enc.diff(dim=1).mean(dim=1)  # (B, T-1, N) -> (B, N)
-        
-        x_enc = x_enc.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
+        # 4. 数据扁平化 - 先用于统计特征: (B, T, N) -> (B*N, T, 1)
+        x_enc_stat = x_enc.permute(0, 2, 1).contiguous().reshape(B * N, T, 1)
 
-        min_values = torch.min(x_enc, dim=1)[0]
-        max_values = torch.max(x_enc, dim=1)[0]
-        medians = torch.median(x_enc, dim=1).values
-        lags = self.calcute_lags(x_enc)
-        trends = x_enc.diff(dim=1).sum(dim=1)
-        
-        # 获取因果知识提示（自适应）- 只生成 B 个
+        # 5. 统计特征（使用 B*N, T, 1 格式）
+        min_values = torch.min(x_enc_stat, dim=1)[0]
+        max_values = torch.max(x_enc_stat, dim=1)[0]
+        medians = torch.median(x_enc_stat, dim=1).values
+        lags = self.calcute_lags(x_enc_stat)
+        trends = x_enc_stat.diff(dim=1).sum(dim=1)
+
+        # 6. 因果 Prompt
         causal_prompt_list = [""] * B
         if self.use_causal and hasattr(self, 'causal_module'):
-            causal_prompt_list = self.causal_module.get_adaptive_causal_prompt(trends_per_var)
+            causal_prompt_list = self.causal_module.get_adaptive_causal_prompt_v2(trends_per_var)
 
-        # 只构造 B 个 prompt（每个 batch 一个）
+        # 7. 构建 Prompt (B 个)
         prompt = []
         for b in range(B):
-            # 取第一个变量的统计量作为代表（或者可以取平均）
             min_values_str = str(min_values[b * N].tolist()[0])
             max_values_str = str(max_values[b * N].tolist()[0])
             median_values_str = str(medians[b * N].tolist()[0])
             lags_values_str = str(lags[b * N].tolist())
-            
-            causal_prompt_text = causal_prompt_list[b]
+            causal_str = causal_prompt_list[b] if b < len(causal_prompt_list) else ""
             
             prompt_ = (
                 f"<|start_prompt|>Dataset description: {self.description}"
-                f"{' ' + causal_prompt_text if causal_prompt_text else ''}"
+                f"{' ' + causal_str if causal_str else ''}"
                 f"Task description: forecast the next {str(self.pred_len)} steps given the previous {str(self.seq_len)} steps information; "
                 "Input statistics: "
                 f"min value {min_values_str}, "
@@ -266,39 +269,67 @@ class Model(nn.Module):
             )
             prompt.append(prompt_)
 
-        x_enc = x_enc.reshape(B, N, T).permute(0, 2, 1).contiguous()
+        # 8. Tokenize
+        tokenizer_out = self.tokenizer(prompt, return_tensors="pt", padding=True, truncation=True, max_length=512)
+        prompt_tokens = tokenizer_out.input_ids.to(x_enc_stat.device)
+        prompt_mask = tokenizer_out.attention_mask.to(x_enc_stat.device)
+        prompt_embeddings = self.llm_model.get_input_embeddings()(prompt_tokens)
 
-        # Tokenize B 个 prompt
-        prompt_tokens = self.tokenizer(prompt, return_tensors="pt", padding=True, truncation=True, max_length=2048).input_ids
-        prompt_embeddings_B = self.llm_model.get_input_embeddings()(prompt_tokens.to(x_enc.device))  # (B, Lp, d_llm)
+        # 9. 扩展 Prompt: (B, L, D) -> (B*N, L, D)
+        prompt_embeddings = prompt_embeddings.unsqueeze(1).expand(-1, N, -1, -1).reshape(B * N, -1, self.d_llm)
+        prompt_mask = prompt_mask.unsqueeze(1).expand(-1, N, -1).reshape(B * N, -1)
 
-        # 扩展到 B*N（每个变量复用同一个 batch 的 prompt）
-        Lp = prompt_embeddings_B.shape[1]
-        prompt_embeddings = prompt_embeddings_B.unsqueeze(1).expand(B, N, Lp, self.d_llm).reshape(B * N, Lp, self.d_llm)
+        # 10. Reshape 给 Patch Embedding: (B*N, T, 1) -> (B*N, 1, T)
+        x_enc = x_enc_stat.permute(0, 2, 1).contiguous()  # (B*N, 1, T)
 
-        source_embeddings = self.mapping_layer(self.word_embeddings.permute(1, 0)).permute(1, 0)
-
-        x_enc = x_enc.permute(0, 2, 1).contiguous()
+        # 11. Patch Embedding
         enc_out, n_vars = self.patch_embedding(x_enc)
-        enc_out = self.reprogramming_layer(enc_out, source_embeddings, source_embeddings)
-        
-        # 整合因果soft tokens
+        enc_out = self.reprogramming_layer(enc_out, 
+                                        self.mapping_layer(self.word_embeddings.permute(1, 0)).permute(1, 0),
+                                        self.mapping_layer(self.word_embeddings.permute(1, 0)).permute(1, 0))
+        # enc_out: (B*N, P, D)
+
+        # 11. 生成因果 Tokens
+        causal_tokens = None
         if self.use_causal and hasattr(self, 'causal_module'):
-            causal_tokens = self.causal_module.forward(B * N).to(x_enc.device)
-            # 拼接: [prompt_embeddings, causal_tokens, enc_out]
+            warmup_ratio = min(1.0, self.current_epoch / max(1, self.total_epochs * 0.5))
+            causal_tokens = self.causal_module(trends_per_var, warmup_ratio=warmup_ratio)
+            
+            # 根据维度reshape到 (B*N, K, D)
+            if causal_tokens.dim() == 4:
+                # VariableAwareCausalEncoder: (B, N, K, D) -> (B*N, K, D)
+                b_c, n_c, k_c, d_c = causal_tokens.shape
+                causal_tokens = causal_tokens.reshape(b_c * n_c, k_c, d_c)
+            elif causal_tokens.dim() == 3:
+                # HierarchicalCausalEncoder: (B, K, D) -> (B*N, K, D)
+                causal_tokens = causal_tokens.unsqueeze(1).expand(-1, N, -1, -1).reshape(B * N, -1, self.d_llm)
+
+        # 12. 拼接所有输入
+        patch_mask = torch.ones((B * N, enc_out.shape[1]), device=x_enc.device)
+        
+        if causal_tokens is not None:
+            causal_mask = torch.ones((B * N, causal_tokens.shape[1]), device=x_enc.device)
             llama_enc_out = torch.cat([prompt_embeddings, causal_tokens, enc_out], dim=1)
+            llama_enc_mask = torch.cat([prompt_mask, causal_mask, patch_mask], dim=1)
         else:
             llama_enc_out = torch.cat([prompt_embeddings, enc_out], dim=1)
-        dec_out = self.llm_model(inputs_embeds=llama_enc_out).last_hidden_state
+            llama_enc_mask = torch.cat([prompt_mask, patch_mask], dim=1)
+        
+        # 13. NaN Check
+        if torch.isnan(llama_enc_out).any():
+            llama_enc_out = torch.nan_to_num(llama_enc_out, nan=0.0)
+
+        # 14. LLM Forward
+        dec_out = self.llm_model(inputs_embeds=llama_enc_out, attention_mask=llama_enc_mask).last_hidden_state
         dec_out = dec_out[:, :, :self.d_ff]
 
-        dec_out = torch.reshape(
-            dec_out, (-1, n_vars, dec_out.shape[-2], dec_out.shape[-1]))
-        dec_out = dec_out.permute(0, 1, 3, 2).contiguous()
+        # 15. Output Projection: (B*N, P, D) -> (B, N, pred_len)
+        dec_out = torch.reshape(dec_out, (B, N, -1, dec_out.shape[-1]))
 
+        dec_out = dec_out.permute(0, 1, 3, 2).contiguous()
+        
         dec_out = self.output_projection(dec_out[:, :, :, -self.patch_nums:])
         dec_out = dec_out.permute(0, 2, 1).contiguous()
-
         dec_out = self.normalize_layers(dec_out, 'denorm')
 
         return dec_out
@@ -311,6 +342,10 @@ class Model(nn.Module):
         mean_value = torch.mean(corr, dim=1)
         _, lags = torch.topk(mean_value, self.top_k, dim=-1)
         return lags
+
+    def set_epoch(self, epoch: int):
+        """设置当前epoch，用于warmup控制"""
+        self.current_epoch = epoch
 
 
 class ReprogrammingLayer(nn.Module):

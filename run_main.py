@@ -110,7 +110,8 @@ parser.add_argument('--causal_loss_weight', type=float, default=0.1, help='weigh
 # 在 causal_loss_weight 之后添加
 parser.add_argument('--causal_token_k', type=int, default=8, 
                     help='number of causal tokens (compress from n_vars to K, set to -1 to disable compression)')
-
+parser.add_argument('--causal_max_edges', type=int, default=100,
+                    help='maximum number of causal edges to use')
 args = parser.parse_args()
 accelerator = Accelerator()
 
@@ -143,6 +144,7 @@ for ii in range(args.itr):
     train_data, train_loader = data_provider(args, 'train')
     vali_data, vali_loader = data_provider(args, 'val')
     test_data, test_loader = data_provider(args, 'test')
+
 
     if args.model == 'Autoformer':
         model = Autoformer.Model(args).float()
@@ -210,11 +212,17 @@ for ii in range(args.itr):
 
 
     for epoch in range(args.train_epochs):
+        # 新增：更新模型的epoch（用于warmup）
+        if hasattr(model, 'module'):
+            model.module.set_epoch(epoch)
+        else:
+            model.set_epoch(epoch)
         iter_count = 0
         train_loss = []
 
         model.train()
         epoch_time = time.time()
+
         for i, (batch_x, batch_y, batch_x_mark, batch_y_mark) in tqdm(enumerate(train_loader)):
             iter_count += 1
             model_optim.zero_grad()
@@ -242,12 +250,16 @@ for ii in range(args.itr):
             loss = criterion(outputs, batch_y)
             
             # 添加因果一致性损失（带动态权重）
-            if args.use_causal and args.use_causal_loss and hasattr(model, 'causal_module'):
-                causal_loss = model.causal_module.compute_consistency_loss(batch_x, outputs)
-                # 动态调整因果损失权重：随着训练进行，逐渐增加权重
-                epoch_progress = epoch / args.train_epochs
-                adaptive_weight = args.causal_loss_weight * min(1.0, epoch_progress * 2)
-                loss = loss + adaptive_weight * causal_loss
+            if args.use_causal and args.use_causal_loss:
+                # 🔥 修复：正确获取causal_module
+                actual_model = model.module if hasattr(model, 'module') else model
+                if hasattr(actual_model, 'causal_module'):
+                    causal_loss = actual_model.causal_module.compute_consistency_loss(batch_x, outputs)
+                    # 🔥 修复：检查causal_loss是否为NaN
+                    if not torch.isnan(causal_loss):
+                        epoch_progress = epoch / args.train_epochs
+                        adaptive_weight = args.causal_loss_weight * min(1.0, epoch_progress * 2)
+                        loss = loss + adaptive_weight * causal_loss
             
             train_loss.append(loss.item())
 
@@ -267,6 +279,8 @@ for ii in range(args.itr):
 
             # 统一的反向传播（accelerate 自动处理混合精度）
             accelerator.backward(loss)
+            # 🔥 新增：梯度裁剪，防止梯度爆炸
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             model_optim.step()
 
             if args.lradj == 'TST':
